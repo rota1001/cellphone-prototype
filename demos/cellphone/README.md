@@ -15,7 +15,7 @@ Cocoa` on Linux).
 ```bash
 demos/cellphone/build.sh           # build lvgl libs + cellphone_demo binary
 demos/cellphone/build.sh demo      # build + launch the SDL demo window
-demos/cellphone/build.sh test      # build + run the 71-check regression test
+demos/cellphone/build.sh test      # build + run the regression test
 demos/cellphone/build.sh report    # test build with the heap-breakdown diagnostic
 demos/cellphone/build.sh clean     # remove build/
 demos/cellphone/build.sh help      # print usage
@@ -25,7 +25,6 @@ Outputs land in `build/`:
 - `build/cellphone_demo` -- interactive SDL window
 - `build/cellphone_test` -- non-interactive harness (`test` mode)
 - `build/cellphone_test_report` -- same harness plus heap census (`report` mode)
-- `build/screenshots/*.png` -- per-screen captures from the test runs
 
 Prerequisites: `cmake`, `ninja`, a C compiler, `sdl2` discoverable via
 `pkg-config`. The script uses the cellphone config under
@@ -171,8 +170,8 @@ footprint is higher (cache framework adds RB-tree nodes, entry headers,
 and per-bitmap allocator overhead on top of the data payload), and is
 best read from `lv_mem_monitor_t` after Test 11.
 
-Optional: `LV_USE_SNAPSHOT` (for the screenshot test harness; off in
-the MCU profile).
+The MCU profile drops `LV_USE_SNAPSHOT` and `LV_USE_SDL` since neither
+is reachable from the target host.
 
 ### MCU shipping profile
 
@@ -185,9 +184,9 @@ including intra-frame transients:
 
 | Metric              | Value     | Note                                      |
 |---------------------|-----------|-------------------------------------------|
-| End-of-cycle pool   | 40 KiB    | Stable across 5 cycles (macOS)            |
-| Peak pool           | 71 KiB    | Allocator high-water mark across Test 11  |
-| `LV_MEM_SIZE`       | 76 KiB    | Peak headroom 5 KiB (~7%)                 |
+| End-of-cycle pool   | 43 KiB    | Stable across 5 cycles (macOS)            |
+| Peak pool           | 73 KiB    | Allocator high-water mark across full run |
+| `LV_MEM_SIZE`       | 76 KiB    | Peak headroom 3 KiB (~4%)                 |
 
 Four cache changes drove the current numbers. The shared L1 metrics
 cache (one table refcounted across all vec font instances) recovered
@@ -241,15 +240,24 @@ size-segregated allocator path for transients).
 ## Automated test
 
 `main_test.c` validates the full user journey (boot, unlock, launch
-each app, back navigation) and captures PNG screenshots for visual
-regression. Run it via:
+each app, back navigation) by structural gates only -- screen-stack
+depth, object-tree counts, pool growth across five push/pop cycles,
+per-font L2 cache budgets, and the L2 hit-rate band. Run it via:
 
 ```bash
 demos/cellphone/build.sh test
 ```
 
-71 checks cover boot, each app, per-cycle pool growth, per-font cache
-sizes, and the L2 hit-rate floor. Screenshots land in `build/screenshots/`.
+113 checks cover boot, the lock-screen slide-to-unlock gesture (under-
+threshold reset and full-slide pop), each app, the dialer call flow
+(keypad accumulation, in-call screen push, 1 s timer flip, end-call
+pop), the calculator arithmetic path (digits, +/=, divide-by-zero,
+clear), per-cycle pool growth (with SMS chat-detail folded into each
+cycle), per-font cache sizes, and the L2 hit-rate band (60% floor,
+95% ceiling -- the ceiling catches workload-collapse regressions
+where the cache "wins" only because the working set shrank).  The
+harness writes nothing to disk; visual inspection is the SDL host's
+job.
 
 ### Heap-breakdown diagnostic
 
@@ -269,6 +277,23 @@ so `liblvgl_demos.a` carries no `printf`/`qsort`/private-header baggage.
 The diagnostic itself requires `LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN`
 (it walks the builtin TLSF pool); the file enforces this via `#error` when
 the gate is active.
+
+#### Calling `cellphone_mem_report()` from a custom host
+
+The entry point is a public symbol, declared in
+`demos/cellphone/mem_report.h`. To use it from your own integration:
+
+```c
+#include "demos/cellphone/mem_report.h"
+
+run_my_workload();      /* push the system into a steady state first */
+cellphone_mem_report();
+```
+
+Compile `demos/cellphone/mem_report.c` into the same target with
+`-DCELLPHONE_TEST_REPORT`. Without the gate the function isn't defined
+and the link fails -- intentional, so a missing build flag surfaces at
+link time instead of producing a silently-empty report.
 
 ## License
 

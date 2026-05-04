@@ -4,12 +4,12 @@
  * Automated test harness for the Cell Phone Demo.
  * Validates the full user journey:
  *   boot -> unlock -> home -> launch each app -> back -> repeat
- * Checks screen stack depth, object tree content, and captures
- * a PNG screenshot of every screen for visual regression.
+ * Gates on screen stack depth, object tree content, pool-growth
+ * deltas, and per-font cache budgets.  Pure structural validation;
+ * no image capture (the SDL host is the visual-inspection path).
  *
  * Usage:
- *   build/cellphone_test [output_dir]
- *   # default output: build/screenshots/
+ *   build/cellphone_test [--focused]
  */
 
 #include "lvgl.h"
@@ -26,21 +26,14 @@
 #include "demos/cellphone/lv_demo_cellphone_photo.h"
 #include "demos/cellphone/lv_demo_cellphone_settings.h"
 #include "demos/cellphone/lv_demo_cellphone_calllog.h"
+#include "demos/cellphone/mem_report.h"
 #if defined(LV_DEMO_CELLPHONE_SKIN) && LV_DEMO_CELLPHONE_SKIN && LV_USE_SDL
     #include "demos/cellphone/lv_demo_cellphone_skin.h"
-#endif
-
-/* Test-only access to private TLSF state for resetting the allocator
- * high-water mark between phases. See mem_reset_peak() below. */
-#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
-    #include "../../src/core/lv_global.h"
-    #include "../../src/stdlib/builtin/lv_tlsf_private.h"
 #endif
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 
 /*********************
  *      DEFINES
@@ -55,7 +48,6 @@ static lv_display_t * s_disp;
 static lv_indev_t  *  s_indev;
 static int s_pass;
 static int s_fail;
-static char s_outdir[256] = "build/screenshots";
 static bool s_focused_mode;
 
 /* Virtual touch state driven by sim_* helpers */
@@ -165,28 +157,12 @@ static void sim_wait_trace(const char * tag, uint32_t ms)
     printf("  [trace] wait done: %s\n", tag);
 }
 
-/** Reset the allocator high-water mark to the current usage. Lets a
- *  subsequent lv_mem_monitor().max_used reflect only allocations made
- *  after this point. Used to isolate Test 11's allocator peak from
- *  the test-artifact spike from lv_snapshot_take() in Tests 01-10
- *  (~300 KiB ARGB8888 framebuffer, off in the MCU profile).
- *
- *  Reaches into private TLSF state. Acceptable for test code; if
- *  LVGL gains a public lv_mem_reset_max_used() upstream, switch. */
-static void mem_reset_peak(void)
-{
-#if LV_USE_STDLIB_MALLOC == LV_STDLIB_BUILTIN
-    LV_GLOBAL_DEFAULT()->tlsf_state.max_used =
-        LV_GLOBAL_DEFAULT()->tlsf_state.cur_used;
-#endif
-}
-
 /** Press at (x, y) and hold. */
 static void sim_press(int32_t x, int32_t y)
 {
     sim_set_touch_point(x, y);
     s_touch_state = LV_INDEV_STATE_PRESSED;
-    sim_wait(32);   /* two frames to register */
+    sim_wait(32);
 }
 
 /** Release the touch. */
@@ -243,145 +219,8 @@ static bool wait_until_top(cellphone_screen_create_fn fn, uint32_t timeout_ms)
 }
 
 /**********************
- *  PNG WRITER
+ *  CHECK
  **********************/
-
-static uint32_t s_crc32_table[256];
-static int s_crc32_inited;
-
-static void crc32_init(void)
-{
-    if(s_crc32_inited) return;
-    for(uint32_t n = 0; n < 256; n++) {
-        uint32_t c = n;
-        for(int k = 0; k < 8; k++)
-            c = (c & 1) ? 0xEDB88320u ^ (c >> 1) : c >> 1;
-        s_crc32_table[n] = c;
-    }
-    s_crc32_inited = 1;
-}
-
-static uint32_t crc32_update(uint32_t crc, const uint8_t * d, size_t len)
-{
-    crc ^= 0xFFFFFFFF;
-    for(size_t i = 0; i < len; i++)
-        crc = s_crc32_table[(crc ^ d[i]) & 0xFF] ^ (crc >> 8);
-    return crc ^ 0xFFFFFFFF;
-}
-
-static void put32be(uint8_t * p, uint32_t v)
-{
-    p[0] = (v >> 24);
-    p[1] = (v >> 16);
-    p[2] = (v >> 8);
-    p[3] = v;
-}
-
-static void png_chunk(FILE * f, const char * type,
-                      const uint8_t * data, uint32_t len)
-{
-    uint8_t h[8];
-    put32be(h, len);
-    memcpy(h + 4, type, 4);
-    fwrite(h, 1, 8, f);
-    if(data && len) fwrite(data, 1, len, f);
-    uint32_t c = crc32_update(0, (const uint8_t *)type, 4);
-    if(data && len) c = crc32_update(c, data, len);
-    uint8_t cb[4];
-    put32be(cb, c);
-    fwrite(cb, 1, 4, f);
-}
-
-static void write_png(const char * path, const uint8_t * buf, int w, int h)
-{
-    crc32_init();
-    FILE * f = fopen(path, "wb");
-    if(!f) {
-        printf("  ERROR: cannot write %s\n", path);
-        return;
-    }
-
-    static const uint8_t sig[8] = {137, 80, 78, 71, 13, 10, 26, 10};
-    fwrite(sig, 1, 8, f);
-
-    uint8_t ihdr[13];
-    put32be(ihdr, (uint32_t)w);
-    put32be(ihdr + 4, (uint32_t)h);
-    ihdr[8] = 8;
-    ihdr[9] = 6;
-    ihdr[10] = ihdr[11] = ihdr[12] = 0;
-    png_chunk(f, "IHDR", ihdr, 13);
-
-    uint32_t rr = 1 + (uint32_t)w * 4;
-    uint32_t rt = rr * (uint32_t)h;
-    uint8_t * raw = malloc(rt);
-    for(int y = 0; y < h; y++) {
-        uint8_t * d = raw + (uint32_t)y * rr;
-        const uint8_t * s = buf + y * w * 4;
-        d[0] = 0;
-        for(int x = 0; x < w; x++) {
-            d[1 + x * 4 + 0] = s[x * 4 + 2]; /* R */
-            d[1 + x * 4 + 1] = s[x * 4 + 1]; /* G */
-            d[1 + x * 4 + 2] = s[x * 4 + 0]; /* B */
-            d[1 + x * 4 + 3] = s[x * 4 + 3]; /* A */
-        }
-    }
-
-    uint32_t a32 = 1, b32 = 0;
-    for(uint32_t i = 0; i < rt; i++) {
-        a32 = (a32 + raw[i]) % 65521;
-        b32 = (b32 + a32) % 65521;
-    }
-
-    uint32_t nb = (rt + 65534) / 65535;
-    uint32_t ds = rt + nb * 5 + 6;
-    uint8_t * dfl = malloc(ds);
-    dfl[0] = 0x78;
-    dfl[1] = 0x01;
-    uint32_t dp = 2, rem = rt, rp2 = 0;
-    while(rem > 0) {
-        uint32_t bl = rem > 65535 ? 65535 : rem;
-        dfl[dp++] = (rem <= 65535) ? 1 : 0;
-        dfl[dp++] = bl & 0xFF;
-        dfl[dp++] = (bl >> 8) & 0xFF;
-        dfl[dp++] = ~bl & 0xFF;
-        dfl[dp++] = (~bl >> 8) & 0xFF;
-        memcpy(dfl + dp, raw + rp2, bl);
-        dp += bl;
-        rp2 += bl;
-        rem -= bl;
-    }
-    put32be(dfl + dp, (b32 << 16) | a32);
-    dp += 4;
-
-    png_chunk(f, "IDAT", dfl, dp);
-    free(dfl);
-    free(raw);
-    png_chunk(f, "IEND", NULL, 0);
-    fclose(f);
-}
-
-/**********************
- *  SCREENSHOT + CHECK
- **********************/
-
-static void screenshot(const char * name)
-{
-    lv_obj_update_layout(lv_screen_active());
-    lv_refr_now(s_disp);
-
-    lv_draw_buf_t * snap = lv_snapshot_take(lv_screen_active(),
-                                            LV_COLOR_FORMAT_ARGB8888);
-    if(snap && snap->data) {
-        char path[512];
-        lv_snprintf(path, sizeof(path), "%s/%s.png", s_outdir, name);
-        int32_t snap_w = lv_display_get_horizontal_resolution(s_disp);
-        int32_t snap_h = lv_display_get_vertical_resolution(s_disp);
-        write_png(path, snap->data, snap_w, snap_h);
-        lv_draw_buf_destroy(snap);
-        printf("  [screenshot] %s/%s.png\n", s_outdir, name);
-    }
-}
 
 static void check(const char * name, bool condition)
 {
@@ -404,6 +243,136 @@ static uint32_t obj_tree_count(lv_obj_t * obj)
         n += obj_tree_count(lv_obj_get_child(obj, i));
     }
     return n;
+}
+
+/** True if any direct-child label of @p obj equals @p needle exactly,
+ *  matches it after a leading FA-glyph + space (e.g. the Call/End-Call
+ *  buttons whose label text is `LV_SYMBOL_CALL " Call"`), or matches
+ *  it before a trailing space-suffix.  Substring match is too loose:
+ *  the calc keypad has both "+/-" and "/", so strstr("/") would hit
+ *  the wrong button. */
+static bool obj_has_child_label_text(lv_obj_t * obj, const char * needle)
+{
+    size_t nl = strlen(needle);
+    uint32_t cc = lv_obj_get_child_count(obj);
+    for(uint32_t i = 0; i < cc; i++) {
+        lv_obj_t * c = lv_obj_get_child(obj, i);
+        if(!lv_obj_check_type(c, &lv_label_class)) continue;
+        const char * t = lv_label_get_text(c);
+        if(!t) continue;
+        if(strcmp(t, needle) == 0) return true;
+        size_t tl = strlen(t);
+        if(tl > nl + 1 && strcmp(t + tl - nl, needle) == 0
+           && t[tl - nl - 1] == ' ') return true;
+        if(tl > nl + 1 && strncmp(t, needle, nl) == 0 && t[nl] == ' ') return true;
+    }
+    return false;
+}
+
+/** Find the first clickable widget in the @p root subtree whose direct-
+ *  child label contains @p needle. Returns NULL when not found. */
+static lv_obj_t * find_clickable_with_label(lv_obj_t * root, const char * needle)
+{
+    if(!root) return NULL;
+    if(lv_obj_has_flag(root, LV_OBJ_FLAG_CLICKABLE)
+       && obj_has_child_label_text(root, needle)) {
+        return root;
+    }
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        lv_obj_t * f = find_clickable_with_label(lv_obj_get_child(root, i), needle);
+        if(f) return f;
+    }
+    return NULL;
+}
+
+/** True if any label anywhere under @p root contains @p needle. */
+static bool screen_has_label_text(lv_obj_t * root, const char * needle)
+{
+    if(!root) return false;
+    if(lv_obj_check_type(root, &lv_label_class)) {
+        const char * t = lv_label_get_text(root);
+        if(t && strstr(t, needle)) return true;
+    }
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        if(screen_has_label_text(lv_obj_get_child(root, i), needle)) return true;
+    }
+    return false;
+}
+
+/** True if any non-button label anywhere under @p root equals @p text
+ *  exactly.  A "non-button label" is one whose immediate parent is not
+ *  an `lv_button` -- this excludes keypad button captions (e.g. the
+ *  calculator's "0", "1", ... or "C" buttons) so a check for the
+ *  display value isn't satisfied by an unrelated button caption.
+ *
+ *  Direct-child-only matching cannot be used here because the screen
+ *  stack wraps each page in an outer scr -> content container, leaving
+ *  the display label two levels below the page returned by
+ *  `cellphone_screen_top()`. */
+static bool screen_has_direct_label_text(lv_obj_t * root, const char * text)
+{
+    if(!root) return false;
+    if(lv_obj_check_type(root, &lv_label_class)) {
+        lv_obj_t * parent = lv_obj_get_parent(root);
+        bool inside_button = parent && lv_obj_check_type(parent, &lv_button_class);
+        if(!inside_button) {
+            const char * label = lv_label_get_text(root);
+            if(label && strcmp(label, text) == 0) return true;
+        }
+    }
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        if(screen_has_direct_label_text(lv_obj_get_child(root, i), text)) return true;
+    }
+    return false;
+}
+
+/** Find the first descendant of @p root with class @p cls. */
+static lv_obj_t * find_widget_by_class(lv_obj_t * root, const lv_obj_class_t * cls)
+{
+    if(!root) return NULL;
+    if(lv_obj_check_type(root, cls)) return root;
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        lv_obj_t * f = find_widget_by_class(lv_obj_get_child(root, i), cls);
+        if(f) return f;
+    }
+    return NULL;
+}
+
+/** Convert display-global coordinates (what lv_obj_get_coords returns)
+ *  to LCD-local (what sim_set_touch_point expects).  When the bezel skin
+ *  is active the SDL window is larger than the LCD, and sim_set_touch_point
+ *  re-applies the offset; without this conversion any obj-coord-driven
+ *  tap lands off-screen. */
+static void lcd_local_from_global(int32_t * x, int32_t * y)
+{
+#if defined(LV_DEMO_CELLPHONE_SKIN) && LV_DEMO_CELLPHONE_SKIN && LV_USE_SDL
+    const cellphone_skin_t * skin = cellphone_skin_active();
+    if(skin) {
+        *x -= skin->lcd_x;
+        *y -= skin->lcd_y;
+    }
+#endif
+}
+
+/** Dispatch CLICKED to the first clickable widget on the active screen
+ *  whose direct-child label matches @p needle.  Returns false when no
+ *  match.  Bypasses the indev so back-to-back keypad taps don't trip
+ *  LVGL's scroll-detection heuristic on the inter-button touch jump --
+ *  what we want to gate on here is the widget's CLICKED handler
+ *  (calculator arithmetic, dialer keypad accumulation, etc.), not the
+ *  indev gesture path itself.  The lock-screen slide and any other
+ *  gesture test continues to exercise the indev via sim_drag. */
+static bool sim_tap_label(const char * needle)
+{
+    lv_obj_t * top = cellphone_screen_top();
+    lv_obj_t * btn = find_clickable_with_label(top, needle);
+    if(!btn) return false;
+    lv_obj_send_event(btn, LV_EVENT_CLICKED, NULL);
+    return true;
 }
 
 static bool navbar_tab_click_or_fail(uint32_t index, const char * name)
@@ -483,14 +452,48 @@ static void test_dialer_keypad(void)
     check("dialer pushed for keypad test", cellphone_screen_depth() == depth_before + 1);
     check("dialer on top", cellphone_screen_top_is(cellphone_dialer_create));
 
-    /* Tap the top-middle key ("2"). */
-    printf("  [progress] dialer keypad tap start\n");
-    sim_click(CELLPHONE_HOR_RES / 2, CELLPHONE_CONTENT_Y + 80);
-    printf("  [progress] dialer keypad tap done\n");
-    sim_wait(100);
-    printf("  [progress] dialer keypad post-tap settle done\n");
-    check("dialer stays on top after digit tap", cellphone_screen_top_is(cellphone_dialer_create));
-    check("dialer depth stable after digit tap", cellphone_screen_depth() == depth_before + 1);
+    /* Drive the full call flow rather than asserting just one tap.
+     * Type 1-2-3, place the call, wait for the in-call timer's first
+     * tick, then end the call.  This exercises s_number accumulation,
+     * the call_cb -> incall_create push, the elapsed-time timer
+     * (1 s cadence), and the end-call pop -- all paths that an MCU
+     * port of LVGL timers / animations is most likely to break. */
+    lv_obj_t * dialer_top = cellphone_screen_top();
+
+    check("tap '1' digit",            sim_tap_label("1"));
+    sim_wait(32);
+    check("tap '2' digit",            sim_tap_label("2"));
+    sim_wait(32);
+    check("tap '3' digit",            sim_tap_label("3"));
+    sim_wait(32);
+    check("dialer number shows '123'",
+          screen_has_label_text(dialer_top, "123"));
+
+    int depth_pre_call = cellphone_screen_depth();
+    check("tap Call",                 sim_tap_label("Call"));
+    sim_wait(200);
+    check("in-call screen pushed",    cellphone_screen_depth() == depth_pre_call + 1);
+    lv_obj_t * incall = cellphone_screen_top();
+    check("in-call status 'Calling...' rendered",
+          screen_has_label_text(incall, "Calling"));
+    check("in-call shows dialed number 123",
+          screen_has_label_text(incall, "123"));
+    check("in-call timer label starts at 00:00",
+          screen_has_label_text(incall, "00:00"));
+
+    /* Timer fires at 1000 ms cadence in incall_create.  Advance just
+     * past one tick and assert the label rolled over to "00:01" so a
+     * broken lv_timer in a target build is caught in seconds, not
+     * minutes-of-watching. */
+    sim_wait(1100);
+    check("in-call timer flipped to 00:01",
+          screen_has_label_text(incall, "00:01"));
+
+    check("tap End Call",             sim_tap_label("End Call"));
+    sim_wait(200);
+    check("in-call screen popped",    cellphone_screen_depth() == depth_pre_call);
+    check("returned to dialer",
+          cellphone_screen_top_is(cellphone_dialer_create));
 
     printf("  [progress] dialer keypad pop start\n");
     cellphone_screen_pop();
@@ -524,14 +527,60 @@ static void test_calc_keypad(void)
     check("calculator pushed for keypad test", cellphone_screen_depth() == depth_before + 1);
     check("calculator on top", cellphone_screen_top_is(cellphone_calc_create));
 
-    /* Tap the top-left digit key. */
-    printf("  [progress] calc keypad tap start\n");
-    sim_click(CELLPHONE_HOR_RES / 6, CELLPHONE_CONTENT_Y + 96);
-    printf("  [progress] calc keypad tap done\n");
-    sim_wait(100);
-    printf("  [progress] calc keypad post-tap settle done\n");
-    check("calculator stays on top after digit tap", cellphone_screen_top_is(cellphone_calc_create));
-    check("calculator depth stable after digit tap", cellphone_screen_depth() == depth_before + 1);
+    /* Arithmetic correctness path.  The structural tap above only proved
+     * the screen survives one click.  Drive a real expression through
+     * execute_op + format_scaled and assert the rendered display, plus
+     * the divide-by-zero error latch and clear path -- those are the
+     * three branches an MCU integrator is most likely to break when
+     * porting calc to a smaller int width or a different scaling.
+     *
+     * sim_tap_label dispatches CLICKED via lv_obj_send_event rather than
+     * the indev, so we need only a single-frame settle for the static
+     * label to refresh. */
+    lv_obj_t * calc_top = cellphone_screen_top();
+
+    const uint32_t TAP_GAP = 32;
+
+    check("tap '1'", sim_tap_label("1"));
+    sim_wait(TAP_GAP);
+    check("tap '2'", sim_tap_label("2"));
+    sim_wait(TAP_GAP);
+    check("display shows '12' after digits",
+          screen_has_label_text(calc_top, "12"));
+
+    check("tap '+'", sim_tap_label("+"));
+    sim_wait(TAP_GAP);
+    check("tap '7'", sim_tap_label("7"));
+    sim_wait(TAP_GAP);
+    check("tap '='", sim_tap_label("="));
+    sim_wait(TAP_GAP);
+    check("display shows '19' after 12+7=",
+          screen_has_label_text(calc_top, "19"));
+
+    check("tap 'C' to clear",     sim_tap_label("C"));
+    sim_wait(TAP_GAP);
+    check("display shows '0' after clear",
+          screen_has_direct_label_text(calc_top, "0"));
+
+    /* Divide-by-zero must latch s_error and render "Error" via
+     * update_display(); subsequent digit/op taps are ignored until C. */
+    check("tap '5'", sim_tap_label("5"));
+    sim_wait(TAP_GAP);
+    check("tap '/'", sim_tap_label("/"));
+    sim_wait(TAP_GAP);
+    check("tap '0'", sim_tap_label("0"));
+    sim_wait(TAP_GAP);
+    check("tap '=' for 5/0",      sim_tap_label("="));
+    sim_wait(TAP_GAP);
+    check("display shows 'Error' after divide-by-zero",
+          screen_has_direct_label_text(calc_top, "Error"));
+
+    check("tap 'C' clears error", sim_tap_label("C"));
+    sim_wait(TAP_GAP);
+    check("display shows '0' after error clear",
+          screen_has_direct_label_text(calc_top, "0"));
+    check("error label cleared",
+          !screen_has_direct_label_text(calc_top, "Error"));
 
     printf("  [progress] calc keypad pop start\n");
     cellphone_screen_pop();
@@ -553,29 +602,69 @@ static void test_01_boot(void)
 
     check("demo started", cellphone_screen_depth() == 2);
     check("booted to lock screen", cellphone_screen_top_is(cellphone_lock_create));
-    screenshot("01_lock_screen");
 }
 
+/** Drive the lock-screen slider via simulated drag gestures and assert
+ *  threshold behavior on both sides of the 90% cutoff.  The previous
+ *  shape of this test bypassed the gesture entirely (chrome_set_visible
+ *  + screen_pop), which left slider physics, the reset-on-release path,
+ *  and the duplicate-VALUE_CHANGED latch all untested -- exactly the
+ *  paths that diverge between desktop and a real touch panel.  Use
+ *  find_widget_by_class to locate the slider rather than hard-coding
+ *  screen y, so a bezel skin or layout tweak can't silently miss the
+ *  drag target. */
 static void test_02_unlock(void)
 {
     printf("\n--- Test 02: Slide to unlock ---\n");
 
-    /* Simulate unlock via direct API: show chrome and pop the lock screen.
-     * This is equivalent to the slider reaching 90% and triggering the
-     * callback in cellphone_lock_create(). */
-    cellphone_chrome_set_visible(true);
-    cellphone_screen_pop();
-    sim_wait(1000);  /* wait for pop animation + delayed delete */
+    lv_obj_t * lock = cellphone_screen_top();
+    lv_obj_t * slider = find_widget_by_class(lock, &lv_slider_class);
+    check("lock-screen slider present", slider != NULL);
+    if(!slider) return;
 
-    check("unlocked to home", cellphone_screen_depth() == 1);
-    check("lock screen removed", !cellphone_screen_top_is(cellphone_lock_create));
-    check("home screen on top", cellphone_screen_top_is(cellphone_home_create));
-    screenshot("02_home_screen");
+    lv_area_t s_area;
+    lv_obj_get_coords(slider, &s_area);
+    int32_t x1 = s_area.x1, x2 = s_area.x2;
+    int32_t y1 = s_area.y1, y2 = s_area.y2;
+    /* Slider coords come back in display-global space (skin offset
+     * already applied).  sim_set_touch_point re-applies the same offset,
+     * so feed it LCD-local. */
+    lcd_local_from_global(&x1, &y1);
+    lcd_local_from_global(&x2, &y2);
+    int32_t y = (y1 + y2) / 2;
+    int32_t x_start = x1 + 6;            /* knob origin, value=0 */
+    int32_t x_mid   = (x1 + x2) / 2;     /* ~50% */
+    int32_t x_far   = x2 - 6;            /* past the 90% threshold */
+
+    /* Under-threshold drag: slider value crosses ~50%, release fires the
+     * RELEASED branch, and the reset animation snaps the value back to 0
+     * without ever crossing 90.  Lock screen must stay on top. */
+    int depth_locked = cellphone_screen_depth();
+    sim_drag(x_start, y, x_mid, y, 200);
+    sim_wait(400);  /* slider reset anim is 200 ms; leave headroom */
+
+    check("under-threshold drag: depth unchanged",
+          cellphone_screen_depth() == depth_locked);
+    check("under-threshold drag: lock stays on top",
+          cellphone_screen_top_is(cellphone_lock_create));
+    check("under-threshold drag: slider snapped back to 0",
+          lv_slider_get_value(slider) == 0);
+
+    /* Full slide: drag past 90% to trigger the shutter reveal.  The
+     * shutter callback chains lv_anim (200 ms top + 200/100 ms bottom +
+     * delete delay), so wait long enough for the pop to settle. */
+    sim_drag(x_start, y, x_far, y, 250);
+    sim_wait(800);
+
+    check("full slide: depth dropped one level",
+          cellphone_screen_depth() == depth_locked - 1);
+    check("full slide: lock screen removed",
+          !cellphone_screen_top_is(cellphone_lock_create));
+    check("full slide: home screen on top",
+          cellphone_screen_top_is(cellphone_home_create));
 }
 
-static void test_app(const char * name,
-                     cellphone_screen_create_fn fn,
-                     const char * screenshot_name)
+static void test_app(const char * name, cellphone_screen_create_fn fn)
 {
     printf("\n--- Test: %s ---\n", name);
 
@@ -599,10 +688,6 @@ static void test_app(const char * name,
         printf("  [progress] tree count done: %s\n", name);
         check("screen has content", tree > 2);
         printf("  (object tree: %" LV_PRIu32 " nodes)\n", tree);
-
-        printf("  [progress] screenshot start: %s\n", name);
-        screenshot(screenshot_name);
-        printf("  [progress] screenshot done: %s\n", name);
     }
 
     /* Pop back */
@@ -627,15 +712,9 @@ int main(int argc, char ** argv)
         if(strcmp(argv[i], "--focused") == 0) {
             s_focused_mode = true;
         }
-        else {
-            strncpy(s_outdir, argv[i], sizeof(s_outdir) - 1);
-            s_outdir[sizeof(s_outdir) - 1] = '\0';
-        }
     }
 
     printf("=== Cell Phone Demo - UI Validation ===\n");
-    printf("Output: %s/\n", s_outdir);
-    mkdir(s_outdir, 0755);
 
     lv_init();
 
@@ -671,7 +750,7 @@ int main(int argc, char ** argv)
     /* Test 02: Unlock */
     test_02_unlock();
 
-    /* Test 03-10: Push each app, screenshot, pop back */
+    /* Test 03-10: Push each app, gate, pop back */
     /* Navbar click path: push a screen, then dismiss it via the navbar's
      * middle tab (which is contextually "Back" when depth > 1).  Catches
      * regressions in chrome-button hit-test, click event delivery, and any
@@ -714,18 +793,32 @@ int main(int argc, char ** argv)
 
     test_dialer_keypad();
     test_calc_keypad();
-    test_app("Phone",      cellphone_dialer_create,   "03_dialer");
-    test_app("Contacts",   cellphone_contacts_create, "04_contacts");
+    test_app("Phone",      cellphone_dialer_create);
+    test_app("Contacts",   cellphone_contacts_create);
     if(!s_focused_mode) {
         /* SMS chat-detail view: the thread list is one screen, a chat detail
-         * (bubbles) is reached by tapping a thread.  Test 03-10 only screenshots
-         * the thread list, so cover the bubble path here. */
+         * (bubbles) is reached by tapping a thread.  test_app only covers the
+         * thread list, so cover the bubble path here. */
         printf("\n--- Test: SMS chat detail (bubble layout) ---\n");
         int depth_before = cellphone_screen_depth();
         cellphone_screen_push(cellphone_sms_create);
         sim_wait(500);
         check("SMS thread list pushed", cellphone_screen_depth() == depth_before + 1);
 
+        /* Park the touch at the row position with state=RELEASED for
+         * one frame before pressing.  The dialer/calc tests dispatch
+         * CLICKED via lv_obj_send_event (bypassing the indev), which
+         * means LVGL's `last_point` still holds the stale coordinate
+         * from the navbar test ((120, ~299)).  Without this settle,
+         * the upcoming sim_press computes vect = row - last_point >
+         * scroll_limit, find_scroll_obj climbs to the SMS list (which
+         * is vertically scrollable), drops the row's PRESSED, and
+         * indev_proc_release suppresses CLICKED.  An lv_indev_reset
+         * alone isn't enough -- it clears act_obj / scroll_obj but
+         * leaves last_point untouched. */
+        lv_indev_reset(s_indev, NULL);
+        sim_set_touch_point(CELLPHONE_HOR_RES / 2, CELLPHONE_CONTENT_Y + 40);
+        sim_wait(32);
         sim_click(CELLPHONE_HOR_RES / 2, CELLPHONE_CONTENT_Y + 40);
         sim_wait(500);
         check("chat detail pushed via row tap",
@@ -736,7 +829,6 @@ int main(int argc, char ** argv)
             uint32_t tree = obj_tree_count(detail);
             printf("  (chat detail tree: %" LV_PRIu32 " nodes)\n", tree);
             check("chat detail has bubbles", tree > 5);
-            screenshot("05a_messages_detail");
         }
 
         cellphone_screen_pop();
@@ -745,12 +837,12 @@ int main(int argc, char ** argv)
         sim_wait(500);
         check("returned to home after chat", cellphone_screen_depth() == depth_before);
     }
-    if(!s_focused_mode) test_app("Messages", cellphone_sms_create, "05_messages");
-    test_app("Calculator", cellphone_calc_create, "06_calculator");
-    if(!s_focused_mode) test_app("Music",      cellphone_music_create,    "07_music");
-    if(!s_focused_mode) test_app("Photos",     cellphone_photo_create,    "08_photos");
-    if(!s_focused_mode) test_app("Settings",   cellphone_settings_create, "09_settings");
-    test_app("Call Log",    cellphone_calllog_create,  "10_call_log");
+    if(!s_focused_mode) test_app("Messages", cellphone_sms_create);
+    test_app("Calculator", cellphone_calc_create);
+    if(!s_focused_mode) test_app("Music",      cellphone_music_create);
+    if(!s_focused_mode) test_app("Photos",     cellphone_photo_create);
+    if(!s_focused_mode) test_app("Settings",   cellphone_settings_create);
+    test_app("Call Log",    cellphone_calllog_create);
 
     if(s_focused_mode) {
         printf("\n=== Summary ===\n");
@@ -796,44 +888,19 @@ int main(int argc, char ** argv)
         int depth_baseline = cellphone_screen_depth();
         size_t end_used[5];
 
-        /* Discard any prior peak (e.g. lv_snapshot_take in Tests 01-10
-         * allocates a ~300 KiB ARGB8888 buffer that the MCU profile
-         * never hits). After this reset, max_used reflects only Test 11. */
-        mem_reset_peak();
-
         /* Snapshot the L2 cache counters so the vector-font-cache phase
          * gates on the Test 11 delta, not the process-lifetime sum. The
-         * earlier per-app phase (Tests 01-10) and chat-detail probe pad
-         * the cumulative ratio with one-shot renders that don't reflect
-         * the cycle-batch workload we actually want to gate. Guarded on
-         * LV_USE_FONT_VEC because the accessor only exists in that build;
-         * a non-vec build skips the gate entirely (the matching read-back
-         * in the vector-font-cache phase is also LV_USE_FONT_VEC-gated). */
+         * earlier per-app phase (Tests 01-10) pads the cumulative ratio
+         * with one-shot renders that don't reflect the cycle-batch
+         * workload we actually want to gate. Guarded on LV_USE_FONT_VEC
+         * because the accessor only exists in that build; a non-vec
+         * build skips the gate entirely (the matching read-back in the
+         * vector-font-cache phase is also LV_USE_FONT_VEC-gated). */
         s_l2_hits_pre_test11 = 0;
         s_l2_misses_pre_test11 = 0;
 #if LV_USE_FONT_VEC
         lv_font_vec_get_l2_stats(&s_l2_hits_pre_test11, &s_l2_misses_pre_test11);
 #endif
-
-        /* Cover the SMS chat-detail render (reached via row tap, not
-         * cycle_fns[]) so the peak gate sees it too. cycle_fns[] only
-         * enumerates root creators; without this pass the peak would
-         * underestimate the worst case on the target. Done before the
-         * cycle batch because once is enough -- chat-detail has no
-         * per-cycle leak risk distinct from its parent. The dialer
-         * in-call screen is intentionally omitted: its consumers
-         * (font_heading + font_large) are both cache-disabled, so it
-         * doesn't shift the L2 hit-rate gate, and its widget tree is
-         * lighter than the chat-detail render that already runs. */
-        lv_display_trigger_activity(s_disp);
-        cellphone_screen_push(cellphone_sms_create);
-        sim_wait(500);
-        sim_click(CELLPHONE_HOR_RES / 2, CELLPHONE_CONTENT_Y + 40);
-        sim_wait(500);
-        cellphone_screen_pop();  /* chat detail */
-        sim_wait(500);
-        cellphone_screen_pop();  /* sms list */
-        sim_wait(500);
 
         for(int n = 0; n < n_cycles; n++) {
             for(int i = 0; i < cycle_count; i++) {
@@ -843,6 +910,30 @@ int main(int argc, char ** argv)
                 lv_display_trigger_activity(s_disp);
                 cellphone_screen_push(cycle_fns[i]);
                 sim_wait(500);
+
+                /* SMS gets an extra drill into chat detail per cycle.  The
+                 * chat-detail render isn't reachable from cycle_fns[] (it's
+                 * pushed by a row tap), and a single one-shot probe outside
+                 * the cycle batch only feeds the peak watermark -- a per-
+                 * open chat-detail leak (e.g. forgotten event handler, label
+                 * buffer left allocated) wouldn't show up in the d23/d34
+                 * delta gate because it'd be amortized into cycle 0's
+                 * warmup.  Folding it inside the loop puts every chat-detail
+                 * push/pop on the same delta-budget footing as the root
+                 * apps. */
+                if(cycle_fns[i] == cellphone_sms_create) {
+                    /* See SMS chat-detail probe earlier: reset + settle so
+                     * the row tap isn't classified as a scroll on the
+                     * SMS list. */
+                    lv_indev_reset(s_indev, NULL);
+                    sim_set_touch_point(CELLPHONE_HOR_RES / 2, CELLPHONE_CONTENT_Y + 40);
+                    sim_wait(32);
+                    sim_click(CELLPHONE_HOR_RES / 2, CELLPHONE_CONTENT_Y + 40);
+                    sim_wait(500);
+                    cellphone_screen_pop();  /* chat detail */
+                    sim_wait(500);
+                }
+
                 cellphone_screen_pop();
                 sim_wait(1000);
             }
@@ -886,10 +977,11 @@ int main(int argc, char ** argv)
          * updated on every alloc/realloc and so captures intra-frame
          * transients (e.g. ThorVG rasterizer scratch buffers, draw-task
          * descriptors) that sampling on frame boundaries would miss.
-         * Set the ceiling once a fresh measurement is taken; allow ~11
-         * KiB drift before forcing a re-evaluation of LV_MEM_SIZE. */
+         * The watermark is never reset, so this is the global peak
+         * across the whole run -- which is exactly the worst case an
+         * MCU integrator has to size LV_MEM_SIZE for. */
         size_t pool_peak = mem_peak_used();
-        printf("  peak pool occupancy across all cycles: %zu KiB\n",
+        printf("  peak pool occupancy across full run: %zu KiB\n",
                pool_peak / 1024);
         /* Ceiling tracks lv_conf_mcu.h LV_MEM_SIZE.  Update both in
          * lockstep -- the gate must equal the shipping pool size minus
@@ -935,7 +1027,17 @@ int main(int argc, char ** argv)
          * process-lifetime cumulative) keeps the per-app phase warmup
          * and chat-detail probe from padding the ratio and masking
          * cycle-batch churn -- those are one-shot renders, not the
-         * sustained workload we actually care about. */
+         * sustained workload we actually care about.
+         *
+         * The ceiling catches the inverse failure mode: a sudden jump
+         * to near-100% almost always means the test workload shrank
+         * (an app dropped, a roller stopped enumerating its full set,
+         * etc.) and the cache is "winning" only because the working set
+         * collapsed.  Without a ceiling that regression slips past as a
+         * "cache improvement" until somebody spots the missing coverage
+         * by hand.  95% is the loosest bound that still flags such a
+         * collapse on the current 240x320 cellphone workload (typical
+         * delta is ~71%, so ~24 percentage points of headroom). */
         uint32_t l2_hits = 0, l2_misses = 0;
         lv_font_vec_get_l2_stats(&l2_hits, &l2_misses);
         uint32_t l2_hits_delta   = l2_hits   - s_l2_hits_pre_test11;
@@ -948,11 +1050,15 @@ int main(int argc, char ** argv)
             printf("  L2 hit rate (Test 11 delta): %" LV_PRIu32 ".%" LV_PRIu32 "%%"
                    " over %" LV_PRIu32 " fetches\n",
                    l2_pct / 10u, l2_pct % 10u, l2_total_delta);
-            char msg[80];
+            char msg[96];
             lv_snprintf(msg, sizeof(msg),
                         "L2 hit rate >= 60.0%% (got %" LV_PRIu32 ".%" LV_PRIu32 "%%)",
                         l2_pct / 10u, l2_pct % 10u);
             check(msg, l2_pct >= 600);
+            lv_snprintf(msg, sizeof(msg),
+                        "L2 hit rate <= 95.0%% (got %" LV_PRIu32 ".%" LV_PRIu32 "%%)",
+                        l2_pct / 10u, l2_pct % 10u);
+            check(msg, l2_pct <= 950);
         }
 
         /* Verify cache budget compliance on each vec font instance.
@@ -1014,7 +1120,6 @@ int main(int argc, char ** argv)
 
     /* Optional heap breakdown via mem_report.c (link with -DCELLPHONE_TEST_REPORT). */
 #ifdef CELLPHONE_TEST_REPORT
-    extern void cellphone_mem_report(void);
     cellphone_mem_report();
 #endif
 

@@ -21,6 +21,7 @@
  */
 
 #include "lvgl.h"
+#include "mem_report.h"
 
 #if defined(CELLPHONE_TEST_REPORT)
 
