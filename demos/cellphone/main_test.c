@@ -60,6 +60,15 @@ static lv_point_t       s_touch_point = {0, 0};
 static uint32_t s_l2_hits_pre_test11;
 static uint32_t s_l2_misses_pre_test11;
 
+/* Per-test peak attribution. The allocator's `max_used` is a process-
+ * lifetime monotonic high-water mark, so per-test deltas against it
+ * collapse to zero after the first peak and a regression in any single
+ * test can hide behind another test's slack. We instead sample the
+ * live `used` value after every simulated frame (every lv_timer_handler
+ * tick that sim_wait runs) and track the per-test max here. test_peak_*
+ * helpers drive it; sim_wait is what samples. */
+static size_t s_test_peak_used;
+
 /**********************
  *  TOUCH SIMULATION
  **********************/
@@ -85,6 +94,36 @@ static void sim_set_touch_point(int32_t x, int32_t y)
     s_touch_point.y = y;
 }
 
+/** Read live (steady-state) pool occupancy.  Used by the per-test peak
+ *  sampler -- max_used is process-lifetime monotonic, so deltas across
+ *  test boundaries collapse to zero after the first peak. */
+static size_t mem_used_now(void)
+{
+    lv_mem_monitor_t m;
+    lv_mem_monitor(&m);
+    return m.free_size <= m.total_size ? (size_t)(m.total_size - m.free_size) : 0;
+}
+
+/** Sample current pool occupancy and bump the per-test peak. */
+static void test_peak_sample(void)
+{
+    size_t used = mem_used_now();
+    if(used > s_test_peak_used) s_test_peak_used = used;
+}
+
+/** Reset the per-test peak. Sampled once at reset so the captured peak
+ *  reflects state-on-entry, not just mid-test transients. */
+static void test_peak_reset(void)
+{
+    s_test_peak_used = 0;
+    test_peak_sample();
+}
+
+static size_t test_peak_get(void)
+{
+    return s_test_peak_used;
+}
+
 /** Advance LVGL by ms milliseconds. */
 static void sim_wait(uint32_t ms)
 {
@@ -93,6 +132,7 @@ static void sim_wait(uint32_t ms)
     for(uint32_t i = 0; i < frames; i++) {
         lv_tick_inc(16);
         lv_timer_handler();
+        test_peak_sample();
     }
 }
 
@@ -375,6 +415,107 @@ static bool sim_tap_label(const char * needle)
     return true;
 }
 
+/** Real-indev companion to sim_tap_label.  Same target-discovery logic
+ *  but drives the physical lv_indev_* path -- lv_indev_reset to drop the
+ *  previous gesture's act_obj/scroll_obj, park the touch at the target
+ *  with state=RELEASED for one frame so LVGL's `last_point` updates,
+ *  then a real PRESSED/RELEASED click pair.  Without the parking trick
+ *  the next PRESSED's vect (target - last_point from a prior tap on a
+ *  different widget) trips find_scroll_obj on any surrounding scrollable
+ *  page and the click is reclassified as a scroll.  The keypad-CLICKED
+ *  handlers behave identically under this path on a desktop, but a
+ *  regression that moves the click target inside a scrollable container
+ *  or that breaks indev hit-test ordering would slip past sim_tap_label
+ *  while showing up here. */
+static bool sim_tap_label_indev(const char * needle)
+{
+    lv_obj_t * top = cellphone_screen_top();
+    lv_obj_t * btn = find_clickable_with_label(top, needle);
+    if(!btn) return false;
+
+    lv_area_t a;
+    lv_obj_get_coords(btn, &a);
+    int32_t cx = (a.x1 + a.x2) / 2;
+    int32_t cy = (a.y1 + a.y2) / 2;
+    lcd_local_from_global(&cx, &cy);
+
+    lv_indev_reset(s_indev, NULL);
+    sim_set_touch_point(cx, cy);
+    sim_wait(32);
+    sim_click(cx, cy);
+    return true;
+}
+
+/** Find the first label widget anywhere under @p root whose text equals
+ *  @p text exactly. Used by gesture tests that need a stable handle on
+ *  a chrome label (e.g. the photo viewer's title bar) to read its
+ *  parent's geometry without hard-coding screen offsets. */
+static lv_obj_t * find_label_obj(lv_obj_t * root, const char * text)
+{
+    if(!root) return NULL;
+    if(lv_obj_check_type(root, &lv_label_class)) {
+        const char * t = lv_label_get_text(root);
+        if(t && strcmp(t, text) == 0) return root;
+    }
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        lv_obj_t * f = find_label_obj(lv_obj_get_child(root, i), text);
+        if(f) return f;
+    }
+    return NULL;
+}
+
+/** Walk @p root and check that every list-button under it paints with
+ *  @p card.  Used by the per-theme list-button color gate.  Stores the
+ *  pass / fail count via out-pointers so the caller can emit a single
+ *  aggregated check() with a useful failure message. */
+static void list_buttons_check_card(lv_obj_t * root, lv_color_t card,
+                                    uint32_t * total, uint32_t * mismatched)
+{
+    if(!root) return;
+    if(lv_obj_check_type(root, &lv_list_button_class)) {
+        (*total)++;
+        lv_color_t c = lv_obj_get_style_bg_color(root, 0);
+        if(!lv_color_eq(c, card))(*mismatched)++;
+    }
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        list_buttons_check_card(lv_obj_get_child(root, i), card, total, mismatched);
+    }
+}
+
+/** Walk @p root and check every direct calllog row -- those that are
+ *  CLICKABLE flex-row containers under a vertically-scrolling list --
+ *  paints with @p card.  Calllog rows aren't lv_list_buttons, they are
+ *  cellphone_obj_fill containers (see lv_demo_cellphone_calllog.c
+ *  row_create), so the lv_list_button_class walker would miss them.
+ *  Instead, identify them as direct children of a SCROLLABLE LV_DIR_VER
+ *  container that have CLICKABLE set and a positive height -- the
+ *  shape that calllog row_create produces. */
+static void calllog_rows_check_card(lv_obj_t * root, lv_color_t card,
+                                    uint32_t * total, uint32_t * mismatched)
+{
+    if(!root) return;
+    bool is_scroll_list = lv_obj_has_flag(root, LV_OBJ_FLAG_SCROLLABLE)
+                          && (lv_obj_get_scroll_dir(root) & LV_DIR_VER);
+    if(is_scroll_list) {
+        uint32_t cc = lv_obj_get_child_count(root);
+        for(uint32_t i = 0; i < cc; i++) {
+            lv_obj_t * c = lv_obj_get_child(root, i);
+            if(lv_obj_has_flag(c, LV_OBJ_FLAG_CLICKABLE)) {
+                (*total)++;
+                lv_color_t bg = lv_obj_get_style_bg_color(c, 0);
+                if(!lv_color_eq(bg, card))(*mismatched)++;
+            }
+        }
+        return;
+    }
+    uint32_t cc = lv_obj_get_child_count(root);
+    for(uint32_t i = 0; i < cc; i++) {
+        calllog_rows_check_card(lv_obj_get_child(root, i), card, total, mismatched);
+    }
+}
+
 static bool navbar_tab_click_or_fail(uint32_t index, const char * name)
 {
     bool ok = cellphone_navbar_tab_click(index);
@@ -436,6 +577,7 @@ static bool navbar_tab_click_wait_or_fail(uint32_t index, const char * click_nam
 static void test_dialer_keypad(void)
 {
     printf("\n--- Test: Phone keypad interaction ---\n");
+    test_peak_reset();
 
     printf("  [progress] dialer keypad home reset start\n");
     cellphone_screen_home();
@@ -501,11 +643,13 @@ static void test_dialer_keypad(void)
     sim_wait(1000);
     printf("  [progress] dialer keypad post-pop settle done\n");
     check("dialer keypad test returned home", cellphone_screen_depth() == depth_before);
+    printf("  [peak] dialer keypad test peak: %zu KiB\n", test_peak_get() / 1024);
 }
 
 static void test_calc_keypad(void)
 {
     printf("\n--- Test: Calculator keypad interaction ---\n");
+    test_peak_reset();
 
     printf("  [progress] calc keypad home reset start\n");
     cellphone_screen_home();
@@ -541,14 +685,20 @@ static void test_calc_keypad(void)
 
     const uint32_t TAP_GAP = 32;
 
-    check("tap '1'", sim_tap_label("1"));
+    /* First digit + operator land via the real indev path so a regression
+     * that breaks click-through on a physical touch panel (gesture
+     * misclassification, hit-test ordering, button-matrix scroll
+     * heuristic) trips a structural gate, not just a manual demo run.
+     * The remaining keypad assertions stay on sim_tap_label so the
+     * arithmetic/error paths are isolated from indev gesture variance. */
+    check("tap '1' (indev)", sim_tap_label_indev("1"));
     sim_wait(TAP_GAP);
     check("tap '2'", sim_tap_label("2"));
     sim_wait(TAP_GAP);
     check("display shows '12' after digits",
           screen_has_label_text(calc_top, "12"));
 
-    check("tap '+'", sim_tap_label("+"));
+    check("tap '+' (indev)", sim_tap_label_indev("+"));
     sim_wait(TAP_GAP);
     check("tap '7'", sim_tap_label("7"));
     sim_wait(TAP_GAP);
@@ -588,6 +738,7 @@ static void test_calc_keypad(void)
     sim_wait(1000);
     printf("  [progress] calc keypad post-pop settle done\n");
     check("calculator keypad test returned home", cellphone_screen_depth() == depth_before);
+    printf("  [peak] calc keypad test peak: %zu KiB\n", test_peak_get() / 1024);
 }
 
 /**********************
@@ -667,6 +818,7 @@ static void test_02_unlock(void)
 static void test_app(const char * name, cellphone_screen_create_fn fn)
 {
     printf("\n--- Test: %s ---\n", name);
+    test_peak_reset();
 
     int depth_before = cellphone_screen_depth();
 
@@ -698,6 +850,305 @@ static void test_app(const char * name, cellphone_screen_create_fn fn)
     printf("  [progress] post-pop settle done: %s\n", name);
 
     check("popped back", cellphone_screen_depth() == depth_before);
+    printf("  [peak] %s test peak: %zu KiB\n", name, test_peak_get() / 1024);
+}
+
+/** Photos coverage with gestures: thumbnail tap pushes the viewer,
+ *  fullscreen tap toggles chrome via animation (verified by reading the
+ *  title bar's y), and a horizontal indev drag must advance the
+ *  tileview to the next photo.  test_app("Photos", ...) only smoke-
+ *  tested push/pop -- gestures are the path most likely to diverge on
+ *  a touch MCU. */
+static void test_photos_gestures(void)
+{
+    printf("\n--- Test: Photos (with gestures) ---\n");
+    test_peak_reset();
+    int depth_before = cellphone_screen_depth();
+
+    cellphone_screen_push(cellphone_photo_create);
+    sim_wait(500);
+    check("Photos pushed", cellphone_screen_depth() == depth_before + 1);
+
+    /* Tap thumbnail '1' (label child of the first grid cell, CLICKABLE) */
+    int depth_after_thumb = cellphone_screen_depth();
+    check("tap thumbnail '1'", sim_tap_label("1"));
+    sim_wait(500);
+    check("photo viewer pushed",
+          cellphone_screen_depth() == depth_after_thumb + 1);
+
+    /* Resolve the viewer's title bar by walking up from its 'Photos'
+     * label child.  The bar's y starts at 0 and the fullscreen toggle
+     * animates it to -28 (and back).  Reading y is more precise than
+     * inferring visibility from labels, since the bar still exists in
+     * the tree after the slide. */
+    lv_obj_t * viewer = cellphone_screen_top();
+    lv_obj_t * title_lbl = find_label_obj(viewer, "Photos");
+    check("viewer title 'Photos' label present", title_lbl != NULL);
+    if(title_lbl) {
+        lv_obj_t * title_bar = lv_obj_get_parent(title_lbl);
+        check("viewer title bar starts at y=0", lv_obj_get_y(title_bar) == 0);
+
+        /* Enter fullscreen: viewer_tap_cb animates over 400 ms, settle 500.
+         * sim_tap_label dispatches CLICKED on the rect (its child label is
+         * 'Photo 1'); the rect's CLICKED handler is the toggle. */
+        check("tap photo to enter fullscreen", sim_tap_label("Photo 1"));
+        sim_wait(500);
+        check("title bar slid off-screen at y=-28",
+              lv_obj_get_y(title_bar) == -28);
+
+        /* Exit fullscreen: 300 ms anim, settle 500. */
+        check("tap photo to exit fullscreen", sim_tap_label("Photo 1"));
+        sim_wait(500);
+        check("title bar restored to y=0", lv_obj_get_y(title_bar) == 0);
+    }
+
+    check("counter shows '1 / 6'", screen_has_label_text(viewer, "1 / 6"));
+
+    /* Horizontal drag must drive the tileview to the next tile.
+     * sim_drag drives the real indev, so a regression in the tileview's
+     * scroll heuristic or in indev hit-test on a CLICKABLE child rect
+     * trips here.  Park the touch one frame before the press so the
+     * vect computed from a stale last_point doesn't trip find_scroll_obj
+     * onto the wrong widget (same trick as the SMS row tap). */
+    int32_t y_mid = CELLPHONE_CONTENT_Y + CELLPHONE_CONTENT_H / 2;
+    int32_t x_right = CELLPHONE_HOR_RES - 30;
+    int32_t x_left  = 30;
+    lv_indev_reset(s_indev, NULL);
+    sim_set_touch_point(x_right, y_mid);
+    sim_wait(32);
+    sim_drag(x_right, y_mid, x_left, y_mid, 250);
+    sim_wait(500);
+    check("counter advanced to '2 / 6' after horizontal swipe",
+          screen_has_label_text(viewer, "2 / 6"));
+
+    cellphone_screen_pop();
+    sim_wait(800);
+    check("popped viewer", cellphone_screen_depth() == depth_after_thumb);
+
+    cellphone_screen_pop();
+    sim_wait(1000);
+    check("popped Photos", cellphone_screen_depth() == depth_before);
+    printf("  [peak] Photos gestures test peak: %zu KiB\n",
+           test_peak_get() / 1024);
+}
+
+/** Settings coverage: drilldown into the Display sub-page (catches
+ *  lv_menu page navigation regressions) and roller drag on the Time
+ *  sub-page (catches roller indev / scroll-snap regressions on touch
+ *  MCUs).  test_app("Settings", ...) only smoke-tested push/pop. */
+static void test_settings_gestures(void)
+{
+    printf("\n--- Test: Settings (drilldown + roller) ---\n");
+    test_peak_reset();
+    int depth_before = cellphone_screen_depth();
+
+    cellphone_screen_push(cellphone_settings_create);
+    sim_wait(500);
+    check("Settings pushed", cellphone_screen_depth() == depth_before + 1);
+
+    /* Display drilldown: tap the 'Display' menu item.  lv_menu loads the
+     * sub-page in place (no cellphone-stack push), so gate on a label
+     * exclusive to the sub-page.  'Brightness' lives only inside
+     * create_display_page. */
+    check("tap 'Display' menu item", sim_tap_label("Display"));
+    sim_wait(500);
+    check("display sub-page loaded ('Brightness' visible)",
+          screen_has_label_text(cellphone_screen_top(), "Brightness"));
+
+    /* Pop and re-push so the menu starts at the main page again -- there
+     * is no cellphone-level back from a sub-page, only lv_menu's own
+     * header back button which is awkward to target without hard-coded
+     * coords. */
+    cellphone_screen_pop();
+    sim_wait(800);
+    cellphone_screen_push(cellphone_settings_create);
+    sim_wait(500);
+
+    /* Time drilldown -> roller drag.  The Time sub-page builds two
+     * infinite rollers (24/60); find the first roller via class. */
+    check("tap 'Time' menu item", sim_tap_label("Time"));
+    sim_wait(500);
+    check("time sub-page loaded ('Set Time' visible)",
+          screen_has_label_text(cellphone_screen_top(), "Set Time"));
+
+    lv_obj_t * roller = find_widget_by_class(cellphone_screen_top(),
+                                             &lv_roller_class);
+    check("Time page has a roller widget", roller != NULL);
+    if(roller) {
+        uint32_t before = lv_roller_get_selected(roller);
+        printf("  [trace] roller starts at index %" LV_PRIu32 "\n", before);
+
+        lv_area_t a;
+        lv_obj_get_coords(roller, &a);
+        int32_t cx = (a.x1 + a.x2) / 2;
+        int32_t cy = (a.y1 + a.y2) / 2;
+        lcd_local_from_global(&cx, &cy);
+
+        /* Drag up by ~one row pitch (CELLPHONE_FONT_LARGE is 22 px so
+         * line-height ~26 px).  30 px of vertical drag clears the
+         * scroll threshold and snaps to the next row.  Park the touch
+         * one frame first so vect on PRESSED doesn't reclassify. */
+        lv_indev_reset(s_indev, NULL);
+        sim_set_touch_point(cx, cy);
+        sim_wait(32);
+        sim_drag(cx, cy, cx, cy - 30, 250);
+        sim_wait(500);
+
+        uint32_t after = lv_roller_get_selected(roller);
+        printf("  [trace] roller now at index %" LV_PRIu32 "\n", after);
+        check("roller advanced after vertical drag", after != before);
+    }
+
+    cellphone_screen_pop();
+    sim_wait(1000);
+    check("returned home from Settings",
+          cellphone_screen_depth() == depth_before);
+    printf("  [peak] Settings gestures test peak: %zu KiB\n",
+           test_peak_get() / 1024);
+}
+
+/** Walk the active contacts and call-log lists and assert every visible
+ *  row paints with the active theme's CARD color.  Catches regressions
+ *  that drop the explicit `cellphone_obj_paint_fill(btn, CARD)` override
+ *  in contacts/calllog row builders, which would otherwise be visible
+ *  only by eye on a manual demo run.  Run once per theme so palette-
+ *  specific drift (Olive cream vs Dark gray) is asserted in both
+ *  configurations. */
+static void test_list_button_colors_for_theme(uint32_t theme_idx,
+                                              const char * theme_name)
+{
+    printf("\n--- Test: list-button color (%s theme) ---\n", theme_name);
+    int depth_before = cellphone_screen_depth();
+
+    cellphone_theme_set(theme_idx);
+    /* lv_demo_cellphone_rebuild() rebuilds the tree against the new
+     * palette so the LVGL theme primary and the demo's per-row CARD
+     * override agree.  Without rebuild, the active screen still carries
+     * the previous theme's primary -- harmless for our explicit-bg
+     * gate, but stale-theme widgets would skew any styling regression
+     * that surfaces only through the LVGL theme cascade. */
+    lv_demo_cellphone_rebuild();
+    sim_wait(500);
+    /* Rebuild restarts at the lock screen -- slide-to-unlock to reach
+     * the home + chrome state where push() is meaningful. */
+    cellphone_screen_pop();
+    sim_wait(500);
+
+    const cellphone_theme_t * theme = cellphone_theme_active();
+    lv_color_t card = theme->card;
+
+    /* Contacts: lv_list_button rows. */
+    cellphone_screen_push(cellphone_contacts_create);
+    sim_wait(500);
+    uint32_t total = 0, mismatched = 0;
+    list_buttons_check_card(cellphone_screen_top(), card, &total, &mismatched);
+    {
+        char msg[96];
+        lv_snprintf(msg, sizeof(msg),
+                    "contacts list-buttons paint with %s CARD (%" LV_PRIu32
+                    "/%" LV_PRIu32 " match)",
+                    theme_name, total - mismatched, total);
+        check(msg, total > 0 && mismatched == 0);
+    }
+    cellphone_screen_pop();
+    sim_wait(500);
+
+    /* Calllog: clickable flex-row containers under a vert-scroll list. */
+    cellphone_screen_push(cellphone_calllog_create);
+    sim_wait(500);
+    total = 0;
+    mismatched = 0;
+    calllog_rows_check_card(cellphone_screen_top(), card, &total, &mismatched);
+    {
+        char msg[96];
+        lv_snprintf(msg, sizeof(msg),
+                    "calllog rows paint with %s CARD (%" LV_PRIu32
+                    "/%" LV_PRIu32 " match)",
+                    theme_name, total - mismatched, total);
+        check(msg, total > 0 && mismatched == 0);
+    }
+    cellphone_screen_pop();
+    sim_wait(500);
+
+    check("depth restored after list-button color check",
+          cellphone_screen_depth() == depth_before);
+}
+
+/** Re-run a scaled-down push/pop matrix under the Dark theme so palette-
+ *  specific regressions register with the same structural / pool gates
+ *  as the Olive cycle batch.  Switches the theme via cellphone_theme_set
+ *  + lv_demo_cellphone_rebuild, runs two cycles (warmup + steady), then
+ *  restores Olive.  Two cycles is enough to catch a per-cycle leak
+ *  without paying the 5-cycle cost twice. */
+static void test_dark_theme_cycle(void)
+{
+    printf("\n--- Test 11b: Dark theme cycle pass ---\n");
+    test_peak_reset();
+
+    cellphone_screen_create_fn cycle_fns[] = {
+        cellphone_dialer_create,   cellphone_contacts_create,
+        cellphone_sms_create,      cellphone_calc_create,
+        cellphone_calllog_create,
+    };
+    const int cycle_count = (int)(sizeof(cycle_fns) / sizeof(cycle_fns[0]));
+    const int n_cycles = 2;
+
+    cellphone_theme_set(1);  /* Dark */
+    lv_demo_cellphone_rebuild();
+    sim_wait(500);
+    cellphone_screen_pop();  /* dismiss lock screen */
+    sim_wait(500);
+
+    int depth_baseline = cellphone_screen_depth();
+    size_t end_used[2] = {0, 0};
+
+    for(int n = 0; n < n_cycles; n++) {
+        for(int i = 0; i < cycle_count; i++) {
+            lv_display_trigger_activity(s_disp);
+            cellphone_screen_push(cycle_fns[i]);
+            sim_wait(400);
+            cellphone_screen_pop();
+            sim_wait(700);
+        }
+        end_used[n] = mem_used_now();
+        printf("  Dark cycle %d: end-of-cycle used=%zu KiB\n",
+               n, end_used[n] / 1024);
+    }
+
+    check("Dark cycle: depth restored after batch",
+          cellphone_screen_depth() == depth_baseline);
+
+    /* Tighter budget than Olive: Dark only runs 2 cycles, so the gate
+     * is across cycle 0 and cycle 1 deltas.  Cycle 0 is warmup (theme
+     * styles, vec font cache fill); cycle 1 should be steady-state.
+     * 16 KiB tolerance leaves room for first-touch glyph rasterization
+     * on Dark-specific surfaces (dropdowns, slider thumbs) without
+     * masking a real per-cycle leak. */
+    size_t d01 = end_used[1] >= end_used[0]
+                 ? end_used[1] - end_used[0] : 0;
+    const size_t budget = 16 * 1024;
+    if(d01 > budget) {
+        char msg[128];
+        lv_snprintf(msg, sizeof(msg),
+                    "Dark cycle: 0->1 growth too high: %zu KiB, budget %zu KiB",
+                    d01 / 1024, budget / 1024);
+        check(msg, false);
+    }
+    else {
+        check("Dark cycle: post-warmup pool stable", true);
+    }
+
+    printf("  [peak] Dark cycle test peak: %zu KiB\n",
+           test_peak_get() / 1024);
+
+    /* Restore Olive so the rest of the run continues against the
+     * baseline palette.  Rebuild leaves us on the lock screen; pop it
+     * so subsequent assertions see a sensible depth. */
+    cellphone_theme_set(0);
+    lv_demo_cellphone_rebuild();
+    sim_wait(500);
+    cellphone_screen_pop();
+    sim_wait(500);
 }
 
 /**********************
@@ -840,8 +1291,8 @@ int main(int argc, char ** argv)
     if(!s_focused_mode) test_app("Messages", cellphone_sms_create);
     test_app("Calculator", cellphone_calc_create);
     if(!s_focused_mode) test_app("Music",      cellphone_music_create);
-    if(!s_focused_mode) test_app("Photos",     cellphone_photo_create);
-    if(!s_focused_mode) test_app("Settings",   cellphone_settings_create);
+    if(!s_focused_mode) test_photos_gestures();
+    if(!s_focused_mode) test_settings_gestures();
     test_app("Call Log",    cellphone_calllog_create);
 
     if(s_focused_mode) {
@@ -1117,6 +1568,27 @@ int main(int argc, char ** argv)
         }
     }
 #endif /* LV_USE_FONT_VEC */
+
+    /* List-button color gates run AFTER the L2 hit-rate gate so
+     * cellphone_theme_set + lv_demo_cellphone_rebuild churn doesn't pad
+     * the Test-11-delta sample with theme-rebuild glyph misses. The
+     * gate walks contacts and call-log under each theme and asserts
+     * every visible row resolves bg_color to the active theme's CARD --
+     * catches regressions in the row helper that would otherwise only
+     * surface as a visual review miss. */
+    if(!s_focused_mode) {
+        test_list_button_colors_for_theme(0, "Olive");
+        test_list_button_colors_for_theme(1, "Dark");
+    }
+
+    /* Dark theme cycle pass: re-run a scaled-down push/pop matrix under
+     * the Dark palette so theme-specific regressions register on the
+     * structural / pool gates. Restores Olive at the end. Placed after
+     * the list-button color gate so the rebuild churn from theme
+     * switching is amortized across both. */
+    if(!s_focused_mode) {
+        test_dark_theme_cycle();
+    }
 
     /* Optional heap breakdown via mem_report.c (link with -DCELLPHONE_TEST_REPORT). */
 #ifdef CELLPHONE_TEST_REPORT
