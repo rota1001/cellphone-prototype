@@ -1140,6 +1140,75 @@ static fv_fixed_t fv_snap(fv_fixed_t v, const fv_fixed_t * snap, int n)
     return v;
 }
 
+static void fv_despeckle_small_stroke(fv_a8_target_t * t)
+{
+    if(t->width <= 0 || t->height <= 0) return;
+
+    const int pixel_count = t->width * t->height;
+    uint8_t * visited = lv_malloc_zeroed((size_t)pixel_count);
+    int * queue = lv_malloc((size_t)pixel_count * sizeof(int));
+    if(!visited || !queue) {
+        lv_free(queue);
+        lv_free(visited);
+        return;
+    }
+
+    for(int y = 0; y < t->height; y++) {
+        for(int x = 0; x < t->width; x++) {
+            int idx = y * t->width + x;
+            uint8_t alpha = t->buf[(size_t)y * t->stride + x];
+            if(alpha < 24 || visited[idx]) continue;
+
+            int head = 0;
+            int tail = 0;
+            int area = 0;
+            uint16_t alpha_sum = 0;
+            bool touches_strong = false;
+
+            visited[idx] = 1;
+            queue[tail++] = idx;
+
+            while(head < tail) {
+                int cur = queue[head++];
+                int cy = cur / t->width;
+                int cx = cur % t->width;
+                uint8_t cur_alpha = t->buf[(size_t)cy * t->stride + cx];
+                area++;
+                alpha_sum = (uint16_t)(alpha_sum + cur_alpha);
+                if(cur_alpha >= 112) touches_strong = true;
+
+                for(int dy = -1; dy <= 1; dy++) {
+                    for(int dx = -1; dx <= 1; dx++) {
+                        if(dx == 0 && dy == 0) continue;
+                        int nx = cx + dx;
+                        int ny = cy + dy;
+                        if(nx < 0 || nx >= t->width || ny < 0 || ny >= t->height) continue;
+                        int nidx = ny * t->width + nx;
+                        if(visited[nidx]) continue;
+                        uint8_t nalpha = t->buf[(size_t)ny * t->stride + nx];
+                        if(nalpha < 24) continue;
+                        visited[nidx] = 1;
+                        queue[tail++] = nidx;
+                    }
+                }
+            }
+
+            /* Cull tiny detached islands but keep real stems/joins. */
+            if(area <= 2 && !touches_strong && alpha_sum <= 120) {
+                for(int i = 0; i < tail; i++) {
+                    int cur = queue[i];
+                    int cy = cur / t->width;
+                    int cx = cur % t->width;
+                    t->buf[(size_t)cy * t->stride + cx] = 0;
+                }
+            }
+        }
+    }
+
+    lv_free(queue);
+    lv_free(visited);
+}
+
 /** Create a circular pen path for stroke rendering.
  *  Pen radius = scale / 24, minimum TWIN_FIXED_HALF.
  *  The pen is a unit circle scaled by the pen matrix. */
@@ -1150,11 +1219,20 @@ static void fv_create_pen(fv_path_t * pen, fv_fixed_t scale_x, fv_fixed_t scale_
     if(pen_x < FV_FIXED_HALF) pen_x = FV_FIXED_HALF;
     if(pen_y < FV_FIXED_HALF) pen_y = FV_FIXED_HALF;
 
-    /* Approximate circle with 8-point polygon */
+    if(scale_x <= (16 * FV_FIXED_ONE)) {
+        pen_x -= pen_x >> 3;
+        pen_y -= pen_y >> 3;
+    }
+
+    /* Approximate circle with 16-point polygon for smoother small curves. */
     fv_path_init(pen);
-    static const int8_t circle_x[] = { 16, 11,  0, -11, -16, -11,   0,  11};
-    static const int8_t circle_y[] = {  0, 11, 16,  11,   0, -11, -16, -11};
-    for(int i = 0; i < 8; i++) {
+    static const int8_t circle_x[] = { 16, 15, 11,  6,   0,  -6, -11, -15,
+                                       -16, -15, -11, -6,  0,   6,  11,  15
+                                     };
+    static const int8_t circle_y[] = {  0,  6, 11, 15,  16,  15,  11,   6,
+                                        0, -6, -11, -15, -16, -15, -11,  -6
+                                     };
+    for(int i = 0; i < 16; i++) {
         fv_sfixed_t cx = fv_fixed_to_sfixed((int32_t)circle_x[i] * pen_x / 16);
         fv_sfixed_t cy = fv_fixed_to_sfixed((int32_t)circle_y[i] * pen_y / 16);
         fv_path_sdraw(pen, cx, cy);
@@ -1517,12 +1595,30 @@ static void fv_outline_to_path(fv_path_t * path, const int8_t * base, const int8
             case 'c': {
                     if(g + 6 > end) goto done;
                     /* Cubic Bezier: 3 control points */
-                    fv_sfixed_t ax = fv_fixed_to_sfixed(FV_SCALE_X(*g++, scale_x));
-                    fv_sfixed_t ay = fv_fixed_to_sfixed(FV_SCALE_Y(*g++, scale_y));
-                    fv_sfixed_t bx = fv_fixed_to_sfixed(FV_SCALE_X(*g++, scale_x));
-                    fv_sfixed_t by = fv_fixed_to_sfixed(FV_SCALE_Y(*g++, scale_y));
-                    x1 = fv_fixed_to_sfixed(FV_SCALE_X(*g++, scale_x));
-                    y1 = fv_fixed_to_sfixed(FV_SCALE_Y(*g++, scale_y));
+                    fv_fixed_t ax_f = FV_SCALE_X(*g++, scale_x);
+                    fv_fixed_t ay_f = FV_SCALE_Y(*g++, scale_y);
+                    fv_fixed_t bx_f = FV_SCALE_X(*g++, scale_x);
+                    fv_fixed_t by_f = FV_SCALE_Y(*g++, scale_y);
+                    fv_fixed_t ex_f = FV_SCALE_X(*g++, scale_x);
+                    fv_fixed_t ey_f = FV_SCALE_Y(*g++, scale_y);
+
+                    if(n_snap_x) {
+                        ax_f = fv_snap(ax_f, snap_x, n_snap_x);
+                        bx_f = fv_snap(bx_f, snap_x, n_snap_x);
+                        ex_f = fv_snap(ex_f, snap_x, n_snap_x);
+                    }
+                    if(n_snap_y) {
+                        ay_f = fv_snap(ay_f, snap_y, n_snap_y);
+                        by_f = fv_snap(by_f, snap_y, n_snap_y);
+                        ey_f = fv_snap(ey_f, snap_y, n_snap_y);
+                    }
+
+                    fv_sfixed_t ax = fv_fixed_to_sfixed(ax_f);
+                    fv_sfixed_t ay = fv_fixed_to_sfixed(ay_f);
+                    fv_sfixed_t bx = fv_fixed_to_sfixed(bx_f);
+                    fv_sfixed_t by = fv_fixed_to_sfixed(by_f);
+                    x1 = fv_fixed_to_sfixed(ex_f);
+                    y1 = fv_fixed_to_sfixed(ey_f);
                     fv_path_scurve(path, ax, ay, bx, by, x1, y1);
                     break;
                 }
@@ -1628,6 +1724,9 @@ static bool fv_rasterize_glyph(lv_font_vec_dsc_t * dsc, const int8_t * base,
     fv_sfixed_t dx = -min_x;
     fv_sfixed_t dy = -min_y;
     fv_fill_path(&target, fill_path, dx, dy);
+    if(font_type == LV_FONT_VEC_TYPE_STROKE && dsc->pixel_size <= 16) {
+        fv_despeckle_small_stroke(&target);
+    }
 
     if(font_type == LV_FONT_VEC_TYPE_STROKE) fv_path_cleanup(&convolved);
     fv_path_cleanup(&stroke);
