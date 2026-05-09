@@ -88,7 +88,7 @@ the user slides to unlock.
 | Messages | `lv_demo_cellphone_sms.c` | list + labels | Conversation list, chat bubbles |
 | Calculator | `lv_demo_cellphone_calc.c` | buttonmatrix | Working arithmetic (scaled integer) |
 | Music | `lv_demo_cellphone_music.c` | list + slider | Track list, simulated playback |
-| Photos | `lv_demo_cellphone_photo.c` | grid + tileview | 3x2 grid, fullscreen swipe |
+| Photos | `lv_demo_cellphone_photo.c` | grid + tileview | 3x2 JPEG grid, fullscreen swipe |
 | Camera | `lv_demo_cellphone_camera.c` | composite | Faux viewfinder scene with HDR/12 MP overlays |
 | Settings | `lv_demo_cellphone_settings.c` | menu | Display, Sound, Wallpaper, Time, About |
 | Call Log | `lv_demo_cellphone_calllog.c` | custom list | Color-coded direction icons |
@@ -137,14 +137,65 @@ All demo data (12 contacts, 4 SMS threads, 15 call log entries,
 
 ## Assets
 
-The demo ships no static image assets. Home-screen icons are rendered
-procedurally each paint tick: a squircle plate with a 2-stop gradient,
-overlaid with either a bundled FA5 glyph (Phone, Contacts, Music,
-Photos, Settings, Call Log) or a hand-tuned silhouette drawn via
-`lv_draw_rect` primitives (Messages, Calculator, Camera, Snake, Pong,
-Tetris). Status-bar and nav-bar chrome use the same vec-font / draw-
-primitive path. This keeps the binary asset-free and lets the icon
-palette swap with the active theme without re-encoding bitmaps.
+Most of the demo remains asset-light: home-screen icons are rendered
+procedurally each paint tick from squircle plates, FA5 glyphs, and a
+small set of hand-tuned draw primitives. `Photos` is the only screen
+that touches an external filesystem.
+
+### `Photos` source mode
+
+`LV_DEMO_CELLPHONE_PHOTOS_SOURCE` selects the handler at compile time:
+
+| Value | Mode  | Behavior |
+|-------|-------|----------|
+| `0` (default) | Auto  | Real JPEG if `LV_USE_TJPGD` and `LV_USE_FS_STDIO` are on **and** the asset directory is reachable at runtime; dummy otherwise |
+| `1` | Forced real | Use real JPEG; surface an in-app "unavailable" notice if the decoder stack is missing or the directory probe fails |
+| `2` | Forced dummy | Skip the JPEG path entirely (no decoder, no filesystem) |
+
+The shipped simulator configs (`lv_conf.h`, `lv_conf_mcu_test.h`) leave
+the demo on Auto with real-JPEG support compiled in; the MCU shipping
+profile (`lv_conf_mcu.h`) hard-codes mode `2` to keep TJPGD and stdio
+out of the build.
+
+### Asset path resolution
+
+Real-JPEG paths are built at compile time as
+`P:<CELLPHONE_PHOTOS_DIR>/{thumbs,view}/<stem>_{thumb,view}.jpg`, where
+`P:` is the `LV_FS_STDIO_LETTER` set in the cellphone configs and
+`CELLPHONE_PHOTOS_DIR` defaults to the relative string
+`"demos/cellphone/assets/photos"`. That default only resolves correctly
+when the binary is run from the project root. To bake in an absolute
+path, configure with:
+
+```bash
+cmake -DLV_DEMO_CELLPHONE_PHOTOS_DIR=/absolute/path/to/photos ...
+```
+
+The cmake glue at `env_support/cmake/main.cmake` resolves the value
+against `CMAKE_SOURCE_DIR` if it's relative and injects it into the
+`lvgl_demos` target as `-DCELLPHONE_PHOTOS_DIR=...`. `build.sh` does
+this automatically with the in-tree fixture path.
+
+### Runtime fallback
+
+On the first source-mode query the demo probes one canonical asset
+(`thumbs/bob_kerrey_portrait_thumb.jpg`) via `lv_fs_path_get_size`. The
+result is cached for the process. If the probe fails — wrong working
+directory, missing FS letter, deleted assets — Auto mode silently drops
+to dummy art, while Forced-real shows the in-app notice. The dummy path
+has no external dependency, so the screen always reaches a usable
+state. `cellphone_photo_source_name()` returns one of `"real-jpeg"`,
+`"dummy"`, `"dummy-assets-missing"`, or `"unavailable-real-jpeg"` for
+diagnostics.
+
+### Fixture set
+
+Six public-domain photos from Wikimedia Commons live under
+`demos/cellphone/assets/photos/`. Each has a 74x74 thumbnail under
+`thumbs/` and a 240x258 viewer copy under `view/`; the original
+masters sit at the directory root and are not loaded at runtime. See
+`demos/cellphone/assets/photos/ATTRIBUTION.md` for source URLs and
+license bases.
 
 ## Configuration
 

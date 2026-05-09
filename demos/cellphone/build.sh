@@ -177,7 +177,8 @@ configure() {
     cmake -S "${PROJECT_ROOT}" -B "${BUILD_DIR}" -G "${GENERATOR}" \
           -DCMAKE_BUILD_TYPE=Debug \
           -DLV_BUILD_SET_CONFIG_OPTS=ON \
-          -DLV_BUILD_CONF_DIR="${PROJECT_ROOT}/demos/cellphone/config"
+          -DLV_BUILD_CONF_DIR="${PROJECT_ROOT}/demos/cellphone/config" \
+          -DLV_DEMO_CELLPHONE_PHOTOS_DIR="${PROJECT_ROOT}/demos/cellphone/assets/photos"
 }
 
 build_lib() {

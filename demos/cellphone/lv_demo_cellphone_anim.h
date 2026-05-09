@@ -47,8 +47,8 @@ void cellphone_anim_set_scale_cb(void * var, int32_t v);
  * playback, repeat, or completed_cb, build the lv_anim_t inline.
  */
 void cellphone_anim_run(lv_obj_t * obj, lv_anim_exec_xcb_t exec_cb,
-                        int32_t v0, int32_t v1, uint32_t dur,
-                        lv_anim_path_cb_t path);
+int32_t v0, int32_t v1, uint32_t dur,
+lv_anim_path_cb_t path);
 
 #endif /* LV_USE_DEMO_CELLPHONE */
 
