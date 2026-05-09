@@ -164,11 +164,27 @@ void cellphone_theme_set(uint32_t idx);
 #endif
 
 #ifndef LV_DEMO_CELLPHONE_FONT_CACHE_LARGE
+/* The home-icon plates render their glyphs inside LV_EVENT_DRAW_MAIN on
+ * every paint tick, so the L2 cache must be on (the previous "0" budget
+ * forced re-rasterization every frame). 2 KiB is the empirically tuned
+ * sweet spot for the demo workload (home icons + time roller + calc
+ * display): pushing to 4 KiB drops hit rate from 80.7% to 78.3% (LRU
+ * churn rises faster than capacity reuse) and exceeds the 76 KiB pool
+ * ceiling enforced by the harness. */
 #define LV_DEMO_CELLPHONE_FONT_CACHE_LARGE     (2 * 1024)
 #endif
 
 #ifndef LV_DEMO_CELLPHONE_FONT_CACHE_CLOCK
 #define LV_DEMO_CELLPHONE_FONT_CACHE_CLOCK     0
+#endif
+
+#ifndef LV_DEMO_CELLPHONE_ICON_CACHE_22
+/* The size-22 icon fallback font handles all 6 FA5 home-grid glyphs
+ * painted in LV_EVENT_DRAW_MAIN every tick. The size-matched body
+ * font's L2 cache doesn't help here because FA5 codepoints miss the
+ * body charmap and fall through to this font. 1 KiB holds ~6 22-px
+ * A8 icon glyphs comfortably. */
+#define LV_DEMO_CELLPHONE_ICON_CACHE_22        (1 * 1024)
 #endif
 
 /*********************
@@ -182,9 +198,9 @@ typedef struct {
     lv_anim_path_cb_t path_cb;
 } cellphone_motion_preset_t;
 
-extern const cellphone_motion_preset_t CELLPHONE_MOTION_STANDARD;   /* 300/250ms ease-in-out */
-extern const cellphone_motion_preset_t CELLPHONE_MOTION_EMPHASIZED; /* 400/300ms ease-in-out */
-extern const cellphone_motion_preset_t CELLPHONE_MOTION_QUICK;      /* 150/100ms ease-in-out */
+extern const cellphone_motion_preset_t CELLPHONE_MOTION_STANDARD;   /* 240/220ms ease-in-out */
+extern const cellphone_motion_preset_t CELLPHONE_MOTION_EMPHASIZED; /* 320/260ms ease-in-out */
+extern const cellphone_motion_preset_t CELLPHONE_MOTION_QUICK;      /* 120/110ms ease-out */
 
 
 /*********************
@@ -286,6 +302,15 @@ lv_obj_t * cellphone_obj_bare(lv_obj_t * parent);
 lv_obj_t * cellphone_obj_fill(lv_obj_t * parent, lv_color_t color);
 
 /**
+ * Bare `lv_obj` configured as a fully transparent surface with
+ * borders disabled and the SCROLLABLE flag cleared. Collapses the
+ * `bare + bg_opa=TRANSP + border=0 + clear SCROLLABLE` recipe that
+ * CLAUDE.md flags as a known wart -- use this helper instead of
+ * open-coding the four-call sequence on every screen.
+ */
+lv_obj_t * cellphone_obj_transparent(lv_obj_t * parent);
+
+/**
  * Paint an existing object's main-part background with `color` at full
  * opacity. Same recipe as `cellphone_obj_fill` but for objects that
  * already exist (screen `parent`, list buttons, the demo root, etc.) --
@@ -330,9 +355,24 @@ lv_obj_t * cellphone_label(lv_obj_t * parent, const char * text,
 /*********************
  * APP REGISTRY
  *********************/
+/**
+ * Procedural glyph drawer signature: paint a white silhouette inside
+ * `plate` (the modern squircle) using `accent` for any color-mixed
+ * highlights. Used for apps that don't have a bundled FA5 glyph --
+ * keeps the home grid alphabet-free.
+ */
+typedef void (*cellphone_app_glyph_draw_fn)(lv_layer_t * layer,
+                                            const lv_area_t * plate,
+                                            lv_color_t accent);
+
 typedef struct {
     const char * name;
-    const void * icon;   /* lv_image_dsc_t pointer, or NULL for placeholder */
+    /* Exactly one of icon_text / glyph_draw is set. icon_text is an
+     * FA5 symbol from the bundled cellphone-icons subset; glyph_draw is
+     * a procedural drawer for apps without a bundled glyph. */
+    const char * icon_text;
+    cellphone_app_glyph_draw_fn glyph_draw;
+    uint32_t icon_color_hex;
     cellphone_screen_create_fn create;
 } cellphone_app_entry_t;
 

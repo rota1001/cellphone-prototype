@@ -234,10 +234,15 @@ static void vec_fonts_init(void)
            != LV_RESULT_OK) goto fail;
         text_ok = i + 1;
     }
-    /* Icon fallback face: sparse FA5 subset, L2 disabled (cache_size=0)
-     * because these glyphs are mostly static after first paint. */
+    /* Icon fallback face: sparse FA5 subset. Size 22 is hot (6 home-grid
+     * glyphs painted in LV_EVENT_DRAW_MAIN every tick); the other sizes
+     * are touched once per screen by static labels and stay at L2=0. */
+    static const uint32_t icon_caches[] = {
+        0, 0, LV_DEMO_CELLPHONE_ICON_CACHE_22, 0,
+    };
     for(uint32_t i = 0; i < n_icon; i++) {
-        if(lv_font_vec_init_ex(icon_fonts[i], icon_d, icon_sizes[i], 0) != LV_RESULT_OK) goto fail;
+        if(lv_font_vec_init_ex(icon_fonts[i], icon_d, icon_sizes[i],
+                               icon_caches[i]) != LV_RESULT_OK) goto fail;
         icon_ok = i + 1;
         text_fonts[icon_text_idx[i]]->fallback = icon_fonts[i];
     }
@@ -269,9 +274,9 @@ fail:
 }
 #endif /* LV_USE_FONT_VEC */
 
-const cellphone_motion_preset_t CELLPHONE_MOTION_STANDARD   = { 300, 250, lv_anim_path_ease_in_out };
-const cellphone_motion_preset_t CELLPHONE_MOTION_EMPHASIZED = { 400, 300, lv_anim_path_ease_in_out };
-const cellphone_motion_preset_t CELLPHONE_MOTION_QUICK      = { 150, 100, lv_anim_path_ease_in_out };
+const cellphone_motion_preset_t CELLPHONE_MOTION_STANDARD   = { 240, 220, lv_anim_path_ease_in_out };
+const cellphone_motion_preset_t CELLPHONE_MOTION_EMPHASIZED = { 320, 260, lv_anim_path_ease_in_out };
+const cellphone_motion_preset_t CELLPHONE_MOTION_QUICK      = { 120, 110, lv_anim_path_ease_out };
 
 /**********************
  *  STATIC PROTOTYPES
@@ -324,30 +329,31 @@ static uint32_t s_screen_event_hidden;
 static lv_style_t s_pressed_style;
 static bool s_pressed_style_inited;
 
-/** Icon image descriptors (from assets/) */
-LV_IMAGE_DECLARE(img_icon_phone);
-LV_IMAGE_DECLARE(img_icon_contacts);
-LV_IMAGE_DECLARE(img_icon_sms);
-LV_IMAGE_DECLARE(img_icon_calc);
-LV_IMAGE_DECLARE(img_icon_music);
-LV_IMAGE_DECLARE(img_icon_photo);
-LV_IMAGE_DECLARE(img_icon_settings);
-LV_IMAGE_DECLARE(img_icon_clock);
+/* Modern phone-UI palette: flat saturated tones tuned for white glyphs
+ * (Tailwind 500-tier) so the icon grid reads cleanly on both Olive and
+ * Dark themes without per-theme palette flips. Apps either map to a
+ * bundled FA5 glyph (icon_text) or to a procedural drawer (glyph_draw)
+ * -- never to a text monogram. */
+#define CELLPHONE_APP_LIST(X) \
+    X("Phone",      LV_SYMBOL_CALL,     NULL,                       0x22C55E, cellphone_dialer_create) \
+    X("Contacts",   LV_SYMBOL_LIST,     NULL,                       0x3B82F6, cellphone_contacts_create) \
+    X("Messages",   NULL,               cellphone_glyph_messages,   0x10B981, cellphone_sms_create) \
+    X("Calculator", NULL,               cellphone_glyph_calculator, 0xF59E0B, cellphone_calc_create) \
+    X("Music",      LV_SYMBOL_AUDIO,    NULL,                       0xEC4899, cellphone_music_create) \
+    X("Photos",     LV_SYMBOL_IMAGE,    NULL,                       0xF97316, cellphone_photo_create) \
+    X("Camera",     NULL,               cellphone_glyph_camera,     0x6B7280, cellphone_camera_create) \
+    X("Settings",   LV_SYMBOL_SETTINGS, NULL,                       0x64748B, cellphone_settings_create) \
+    X("Call Log",   LV_SYMBOL_REFRESH,  NULL,                       0x8B5CF6, cellphone_calllog_create) \
+    X("Snake",      NULL,               cellphone_glyph_snake,      0x14B8A6, cellphone_snake_create) \
+    X("Pong",       NULL,               cellphone_glyph_pong,       0x6366F1, cellphone_pong_create) \
+    X("Tetris",     NULL,               cellphone_glyph_tetris,     0xEF4444, cellphone_tetris_create)
 
 /** App registry -- order matches the home screen grid. */
 static const cellphone_app_entry_t s_apps[] = {
-    { "Phone",      &img_icon_phone,    cellphone_dialer_create },
-    { "Contacts",   &img_icon_contacts, cellphone_contacts_create },
-    { "Messages",   &img_icon_sms,      cellphone_sms_create },
-    { "Calculator", &img_icon_calc,     cellphone_calc_create },
-    { "Music",      &img_icon_music,    cellphone_music_create },
-    { "Photos",     &img_icon_photo,    cellphone_photo_create },
-    { "Camera",     NULL,               cellphone_camera_create },
-    { "Settings",   &img_icon_settings, cellphone_settings_create },
-    { "Call Log",   &img_icon_clock,    cellphone_calllog_create },
-    { "Snake",      NULL,               cellphone_snake_create },
-    { "Pong",       NULL,               cellphone_pong_create },
-    { "Tetris",     NULL,               cellphone_tetris_create },
+#define X(name, icon_text, glyph_draw, color_hex, create_fn) \
+    { name, icon_text, glyph_draw, color_hex, create_fn },
+    CELLPHONE_APP_LIST(X)
+#undef X
 };
 
 #define APP_COUNT (sizeof(s_apps) / sizeof(s_apps[0]))
@@ -617,6 +623,15 @@ lv_obj_t * cellphone_obj_fill(lv_obj_t * parent, lv_color_t color)
 {
     lv_obj_t * obj = cellphone_obj_bare(parent);
     cellphone_obj_paint_fill(obj, color);
+    return obj;
+}
+
+lv_obj_t * cellphone_obj_transparent(lv_obj_t * parent)
+{
+    lv_obj_t * obj = cellphone_obj_bare(parent);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(obj, 0, 0);
+    lv_obj_clear_flag(obj, LV_OBJ_FLAG_SCROLLABLE);
     return obj;
 }
 
