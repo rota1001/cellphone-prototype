@@ -43,6 +43,48 @@
 #define SCR_W   CELLPHONE_HOR_RES    /* 240 */
 #define SCR_H   CELLPHONE_VER_RES    /* 320 */
 
+#ifdef CELLPHONE_TEST_SCREENSHOT
+/* Snapshot the currently active LVGL screen to a P6 PPM file. PPM is
+ * a 3-byte header + raw RGB scanlines, so no encoder dep is needed.
+ * build.sh's `screenshot` mode runs `convert` afterwards to produce
+ * the final PNG. Skips silently if snapshot creation fails (the next
+ * harness gate will already catch a broken screen). */
+static void capture_screen_ppm(const char * out_path)
+{
+    lv_obj_t * scr = lv_screen_active();
+    if(!scr) return;
+
+    lv_draw_buf_t * buf = lv_snapshot_take(scr, LV_COLOR_FORMAT_RGB888);
+    if(!buf) {
+        printf("[screenshot] snapshot failed for %s\n", out_path);
+        return;
+    }
+
+    FILE * f = fopen(out_path, "wb");
+    if(!f) {
+        printf("[screenshot] open failed for %s\n", out_path);
+        lv_draw_buf_destroy(buf);
+        return;
+    }
+
+    uint32_t w = buf->header.w;
+    uint32_t h = buf->header.h;
+    fprintf(f, "P6\n%u %u\n255\n", (unsigned)w, (unsigned)h);
+    /* Write row-by-row using header.stride: lv_snapshot may pad rows
+     * for alignment, so a single fwrite of data_size would carry the
+     * padding bytes into the PPM and shift every scanline. */
+    for(uint32_t y = 0; y < h; y++) {
+        const uint8_t * row = buf->data + (size_t)y * buf->header.stride;
+        fwrite(row, 3, w, f);
+    }
+
+    fclose(f);
+    lv_draw_buf_destroy(buf);
+    printf("[screenshot] wrote %s (%ux%u)\n",
+           out_path, (unsigned)w, (unsigned)h);
+}
+#endif
+
 /**********************
  *  STATIC VARIABLES
  **********************/
@@ -787,6 +829,10 @@ static void test_01_boot(void)
 
     check("demo started", cellphone_screen_depth() == 2);
     check("booted to lock screen", cellphone_screen_top_is(cellphone_lock_create));
+
+#ifdef CELLPHONE_TEST_SCREENSHOT
+    capture_screen_ppm("/tmp/cellphone_01_lock_screen.ppm");
+#endif
 }
 
 /** Drive the lock-screen slider via simulated drag gestures and assert
@@ -847,6 +893,10 @@ static void test_02_unlock(void)
           !cellphone_screen_top_is(cellphone_lock_create));
     check("full slide: home screen on top",
           cellphone_screen_top_is(cellphone_home_create));
+
+#ifdef CELLPHONE_TEST_SCREENSHOT
+    capture_screen_ppm("/tmp/cellphone_02_home_screen.ppm");
+#endif
 }
 
 static void test_app(const char * name, cellphone_screen_create_fn fn)
@@ -1709,6 +1759,13 @@ int main(int argc, char ** argv)
          * lockstep -- the gate must equal the shipping pool size minus
          * 0 KiB (the gate enforces the budget directly, not headroom). */
         const size_t peak_ceiling = 76 * 1024;
+#ifdef CELLPHONE_TEST_SCREENSHOT
+        /* Screenshot mode runs lv_snapshot_take, which allocates a
+         * full-display RGB888 buffer (~378 KiB at 300x430 with the
+         * skin) and trips the gate by design. Skip the budget check
+         * here -- the regular `test` mode still enforces it. */
+        printf("  [screenshot mode] skipping pool-peak ceiling gate\n");
+#else
         if(pool_peak > peak_ceiling) {
             char msg[128];
             lv_snprintf(msg, sizeof(msg),
@@ -1720,6 +1777,7 @@ int main(int argc, char ** argv)
         else {
             check("pool peak below MCU profile ceiling (76 KiB)", true);
         }
+#endif
     }
 
 #if LV_USE_FONT_VEC
