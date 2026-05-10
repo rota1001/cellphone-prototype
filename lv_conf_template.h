@@ -1420,6 +1420,17 @@
 
 #endif /*LV_USE_LOVYAN_GFX*/
 
+/** Driver for tslib touchscreen input */
+#define LV_USE_TSLIB    0
+
+#if LV_USE_TSLIB
+    /** Touchscreen device. Set to the raw input device **/
+    #define LV_TSLIB_TSDEVICE   "/dev/input/event0"
+
+    /** Calibration file. Uses TSLIB default if not set **/
+    #define LV_TSLIB_CALIBRATION    "/etc/pointercal"
+#endif
+
 /** Driver for evdev input devices */
 #define LV_USE_EVDEV    0
 
